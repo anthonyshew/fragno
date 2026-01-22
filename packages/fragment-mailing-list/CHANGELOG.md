@@ -1,5 +1,18 @@
 # @fragno-dev/fragment-mailing-list
 
+## 0.0.5
+
+### Patch Changes
+
+- Updated dependencies [f569301]
+- Updated dependencies [1902f30]
+- Updated dependencies [301e2f8]
+- Updated dependencies [5f6f90e]
+- Updated dependencies [a5ead11]
+- Updated dependencies [7c60341]
+  - @fragno-dev/core@0.2.0
+  - @fragno-dev/db@0.2.3
+
 ## 0.0.4
 
 ### Patch Changes
