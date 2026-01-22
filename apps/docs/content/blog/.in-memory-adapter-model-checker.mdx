@@ -1,0 +1,236 @@
+---
+title: "Draft: Deterministic DB Tests with the In-Memory Adapter and Model Checker"
+description:
+  "A fast, deterministic way to exercise UOW interleavings and catch concurrency bugs without
+  spinning up a real database."
+date: "2026-01-22"
+author: "Wilco Kruijer"
+image: "test-tube.png"
+---
+
+# Draft: Deterministic DB Tests with the In-Memory Adapter and Model Checker
+
+Fragno DB uses optimistic concurrency control (OCC) with a two-phase Unit of Work (retrieve then
+mutate). That gives you nice ergonomics, but it also means concurrency bugs show up when two
+transactions interleave in just the wrong order. Reproducing those bugs with real databases is
+painful and nondeterministic.
+
+This post introduces two tools that make concurrency testing predictable and fast:
+
+- The **in-memory adapter**, which matches SQLite semantics but runs entirely in memory.
+- The **model checker**, which enumerates or samples interleavings of UOW transactions.
+
+The punchline: you can surface subtle interleaving bugs in seconds, without flakes, and without
+booting a database.
+
+## The In-Memory Adapter
+
+The in-memory adapter is a `DatabaseAdapter` implementation designed for testing. It mirrors the
+SQLite adapter behavior: constraints, indexes, and query semantics are aligned so your tests stay
+honest. It is deterministic by default when you provide an `idSeed`, and it can even accept custom
+ID generators for full control.
+
+```typescript
+import { InMemoryAdapter } from "@fragno-dev/db";
+import { column, idColumn, schema } from "@fragno-dev/db/schema";
+
+const testSchema = schema((s) =>
+  s.addTable("users", (t) => t.addColumn("id", idColumn()).addColumn("name", column("string"))),
+);
+
+const adapter = new InMemoryAdapter({ idSeed: "test-seed" });
+const db = adapter.createQueryEngine(testSchema, "test");
+
+await db.create("users", { name: "Ada" });
+const users = await db.find("users", (b) => b.whereIndex("primary"));
+
+await adapter.close();
+```
+
+Why this matters: you can run hundreds of test cases quickly, and you can trust that constraint
+errors, index lookups, and value comparisons behave like production.
+
+## The Model Checker
+
+The model checker executes UOW transactions under different interleavings. Each transaction has two
+phases: retrieve and mutate. The model checker explores the orderings of those phases so you can
+spot interleaving-sensitive bugs.
+
+```typescript
+import { createRawUowTransaction, runModelChecker } from "@fragno-dev/test";
+
+const result = await runModelChecker({
+  schema: testSchema,
+  mode: "exhaustive",
+  history: false,
+  createContext,
+  setup: async (ctx) => {
+    await ctx.queryEngine.create("users", { name: "seed" });
+  },
+  buildTransactions: () => [
+    /* ... */
+  ],
+});
+
+console.log(result.schedules);
+```
+
+The model checker supports three modes:
+
+- `exhaustive` enumerates all interleavings.
+- `random` samples schedules, using a seed for determinism.
+- `infinite` explores until the frontier is exhausted or you stop it.
+
+## A Concrete Bug: Overselling Inventory
+
+Here is a minimal example that consistently fails under certain interleavings. The bug is in the
+transaction logic: each buyer reads remaining stock and then writes a new value without a
+`check()`-guarded update or uniqueness constraint. With two buyers and one unit of stock, some
+interleavings allow **two orders**.
+
+```typescript
+import { InMemoryAdapter } from "@fragno-dev/db";
+import { idColumn, schema } from "@fragno-dev/db/schema";
+import { createRawUowTransaction, defaultStateHasher, runModelChecker } from "@fragno-dev/test";
+
+const reservationSchema = schema((s) =>
+  s
+    .addTable("stock", (t) => t.addColumn("id", idColumn()).addColumn("remaining", "integer"))
+    .addTable("orders", (t) => t.addColumn("id", idColumn()).addColumn("note", "string")),
+);
+
+const createContext = async () => {
+  const adapter = new InMemoryAdapter({ idSeed: "model-checker-invariant" });
+  const queryEngine = adapter.createQueryEngine(reservationSchema, "model-checker-invariant");
+  return {
+    ctx: {
+      queryEngine,
+      createUnitOfWork: queryEngine.createUnitOfWork,
+    },
+    cleanup: async () => {
+      await adapter.close();
+    },
+  };
+};
+
+const buildBuyer = (label: string) =>
+  createRawUowTransaction({
+    name: label,
+    retrieve: async (uow) => {
+      uow.find("stock", (b) => b.whereIndex("primary"));
+      const results = (await uow.executeRetrieve()) as unknown[];
+      const rows = (results[0] ?? []) as Array<{ id: unknown; remaining: number }>;
+      const stock = rows[0];
+      if (!stock) {
+        throw new Error("Stock row missing");
+      }
+      return { stockId: stock.id, remaining: stock.remaining };
+    },
+    mutate: async (uow, txCtx) => {
+      if (txCtx.retrieveResult.remaining <= 0) {
+        return;
+      }
+      uow.create("orders", { note: `order-${label}` });
+      uow.update("stock", txCtx.retrieveResult.stockId, (b) =>
+        b.set({ remaining: txCtx.retrieveResult.remaining - 1 }),
+      );
+      const { success } = await uow.executeMutations();
+      if (!success) {
+        throw new Error("Mutation failed");
+      }
+    },
+  });
+
+const maxOrders = 1;
+const stateHasher = async (ctx) => {
+  const orders = await ctx.queryEngine.find("orders", (b) => b.whereIndex("primary"));
+  if (orders.length > maxOrders) {
+    const suffix = maxOrders === 1 ? "" : "s";
+    throw new Error(`Invariant violated: expected at most ${maxOrders} order${suffix}`);
+  }
+  return defaultStateHasher(ctx);
+};
+
+await runModelChecker({
+  schema: reservationSchema,
+  mode: "exhaustive",
+  history: false,
+  stateHasher,
+  createContext,
+  setup: async (ctx) => {
+    await ctx.queryEngine.create("stock", { remaining: maxOrders });
+  },
+  buildTransactions: () => [buildBuyer("buyer-a"), buildBuyer("buyer-b")],
+});
+```
+
+This run fails with:
+
+```text
+Invariant violated: expected at most 1 order
+```
+
+That is exactly the failure you want to see in a test. The model checker forces the problematic
+interleaving and gives you a reproducible signal.
+
+## Drop-In Actor Scheduling (New)
+
+For real services and workflows, you can run the model checker without rewriting your code into raw
+UOW transactions. Wrap an adapter with `ModelCheckerAdapter`, then describe concurrent actors
+(runner ticks, event sends, time advancement) and attach invariants.
+
+```typescript
+import { ModelCheckerAdapter, runModelCheckerWithActors } from "@fragno-dev/test";
+import { InMemoryAdapter } from "@fragno-dev/db";
+
+const adapter = new ModelCheckerAdapter(new InMemoryAdapter({ idSeed: "mc" }));
+
+const result = await runModelCheckerWithActors({
+  schema: testSchema,
+  mode: "random",
+  seed: 7,
+  maxSchedules: 10,
+  history: false,
+  createContext: async () => {
+    const queryEngine = adapter.createQueryEngine(testSchema, "mc");
+    return {
+      adapter,
+      ctx: { queryEngine },
+      queryEngine,
+    };
+  },
+  buildActors: (ctx) => [
+    { name: "runner-a", run: () => ctx.queryEngine.find("users", (b) => b.whereIndex("primary")) },
+    { name: "runner-b", run: () => ctx.queryEngine.find("users", (b) => b.whereIndex("primary")) },
+  ],
+  invariants: [
+    async ({ queryEngine }) => {
+      const rows = await queryEngine.find("users", (b) => b.whereIndex("primary"));
+      if (rows.length > 1) {
+        throw new Error("Unexpected row count");
+      }
+    },
+  ],
+});
+```
+
+This is the same mechanism we now use to model-check real workflows: runner ticks, event sends,
+retries, timeouts, and child workflow creation.
+
+## Fixing the Bug
+
+In practice, you fix this by enforcing concurrency checks in the mutation phase:
+
+- Use `.check()` on the stock row so the update fails if the version changed.
+- Or enforce a uniqueness constraint that makes the oversell invalid.
+
+Both choices are easy to model-check. If the invariant no longer fails across interleavings, your
+fix is likely correct.
+
+## Why This Matters
+
+Concurrency bugs are real and expensive. The in-memory adapter and model checker turn concurrency
+bugs into regular, deterministic unit tests. That is the difference between hoping a test suite
+catches race conditions and actually proving that it does.
+
+If you want help turning real transactional code into a model-checker scenario, I am happy to help.

@@ -1,0 +1,242 @@
+---
+title: Model Checker
+description: Explore Unit of Work interleavings with a deterministic, in-memory adapter.
+---
+
+import { Callout } from "fumadocs-ui/components/callout";
+
+<Callout title="Active development" type="warn">
+  The model checker is in active development. Expect API changes and expanding coverage.
+</Callout>
+
+The model checker explores different retrieve/mutate interleavings to surface concurrency bugs in
+Unit of Work transactions. Use it with the in-memory adapter to keep runs deterministic and fast.
+
+## In-Memory Adapter
+
+If you want a fast, deterministic adapter without external dependencies, use the in-memory adapter
+from `@fragno-dev/db`. You can also pass deterministic ID generators to keep tests stable.
+
+```typescript
+import { InMemoryAdapter } from "@fragno-dev/db";
+import { column, idColumn, schema } from "@fragno-dev/db/schema";
+
+const testSchema = schema((s) =>
+  s.addTable("users", (t) => t.addColumn("id", idColumn()).addColumn("name", column("string"))),
+);
+
+const adapter = new InMemoryAdapter({
+  idSeed: "test-seed",
+});
+
+const db = adapter.createQueryEngine(testSchema, "test");
+
+await db.create("users", { name: "Ada" });
+const users = await db.find("users", (b) => b.whereIndex("primary"));
+
+await adapter.close();
+```
+
+## Raw UOW Interleavings
+
+For small units of work, use raw transactions and let the checker enumerate interleavings.
+
+```typescript
+import { InMemoryAdapter } from "@fragno-dev/db";
+import { column, idColumn, schema } from "@fragno-dev/db/schema";
+import { createRawUowTransaction, runModelChecker } from "@fragno-dev/test";
+
+const testSchema = schema((s) =>
+  s.addTable("users", (t) => t.addColumn("id", idColumn()).addColumn("name", column("string"))),
+);
+
+const createContext = async () => {
+  const adapter = new InMemoryAdapter({ idSeed: "model-checker" });
+  const queryEngine = adapter.createQueryEngine(testSchema, "model-checker");
+  return {
+    ctx: {
+      queryEngine,
+      createUnitOfWork: queryEngine.createUnitOfWork,
+    },
+    cleanup: async () => {
+      await adapter.close();
+    },
+  };
+};
+
+const result = await runModelChecker({
+  schema: testSchema,
+  mode: "exhaustive",
+  history: false,
+  createContext,
+  setup: async (ctx) => {
+    await ctx.queryEngine.create("users", { name: "seed" });
+  },
+  buildTransactions: () => [
+    createRawUowTransaction({
+      name: "writer-a",
+      retrieve: async (uow) => {
+        uow.find("users", (b) => b.whereIndex("primary"));
+        const results = (await uow.executeRetrieve()) as unknown[];
+        const rows = (results[0] ?? []) as Array<{ name: string }>;
+        return rows.length;
+      },
+      mutate: async (uow, txCtx) => {
+        uow.create("users", { name: `a-${txCtx.retrieveResult}` });
+        const { success } = await uow.executeMutations();
+        if (!success) {
+          throw new Error("Mutation failed");
+        }
+      },
+    }),
+  ],
+});
+
+console.log(result.schedules);
+```
+
+## Runtime Injection
+
+If your transactions depend on time or randomness, inject a deterministic runtime so interleavings
+stay reproducible.
+
+```typescript
+import { defaultFragnoRuntime } from "@fragno-dev/core";
+import { createWorkflowsTestRuntime } from "@fragno-dev/fragment-workflows/test";
+
+const runtime = process.env.CI
+  ? createWorkflowsTestRuntime({ startAt: 0, seed: 42 })
+  : defaultFragnoRuntime;
+
+const result = await runModelChecker({
+  schema: testSchema,
+  mode: "exhaustive",
+  runtime,
+  createContext,
+  buildTransactions: () => [
+    createRawUowTransaction({
+      name: "uses-runtime",
+      retrieve: async (ctx) => ctx.runtime?.time.now(),
+      mutate: async (ctx) => ctx.runtime?.random.uuid(),
+    }),
+  ],
+});
+```
+
+## Drop-In Actor Model Checker
+
+For real workflows and services, use the model-checker adapter and schedule actor operations instead
+of hand-writing raw transactions. This uses real code paths and UOW instrumentation under the hood.
+
+```typescript
+import { ModelCheckerAdapter, runModelCheckerWithActors } from "@fragno-dev/test";
+import { InMemoryAdapter } from "@fragno-dev/db";
+
+const adapter = new ModelCheckerAdapter(new InMemoryAdapter({ idSeed: "mc" }));
+
+const result = await runModelCheckerWithActors({
+  schema: testSchema,
+  mode: "random",
+  seed: 7,
+  maxSchedules: 10,
+  history: false,
+  createContext: async () => {
+    const queryEngine = adapter.createQueryEngine(testSchema, "mc");
+    return {
+      adapter,
+      ctx: { queryEngine },
+      queryEngine,
+    };
+  },
+  buildActors: (ctx) => [
+    {
+      name: "actor-a",
+      run: async () => ctx.queryEngine.find("users", (b) => b.whereIndex("primary")),
+    },
+  ],
+});
+```
+
+You can also use the test builder with a model-checker adapter:
+
+```typescript
+const { fragments } = await buildDatabaseFragmentsTest()
+  .withTestAdapter({ type: "model-checker", options: { idSeed: "test-seed" } })
+  .withFragment("myFragment", instantiate(myDatabaseFragmentDefinition).withRoutes(routes))
+  .build();
+```
+
+## Invariants
+
+Invariants are test-only checks that run after each scheduled step. They are the primary way to
+encode correctness for concurrent workflows.
+
+```typescript
+const invariant = async ({ queryEngine }) => {
+  const tasks = await queryEngine.find("workflow_task", (b) => b.whereIndex("primary"));
+  const duplicates = new Set();
+  for (const task of tasks) {
+    const key = `${task.workflowName}:${task.instanceId}:${task.runNumber}`;
+    if (duplicates.has(key)) {
+      throw new Error("Duplicate workflow_task row detected");
+    }
+    duplicates.add(key);
+  }
+};
+```
+
+## Time Control
+
+Use a deterministic clock in your harness (such as `createWorkflowsTestClock`) and advance time as
+an actor. This lets you check timeout and sleep behavior under interleavings.
+
+```typescript
+buildActors: (harness) => [
+  { name: "runner", run: () => harness.tick({ maxInstances: 1, maxSteps: 5 }) },
+  { name: "advance-time", run: () => harness.clock.advanceBy("2 s") },
+];
+```
+
+## Workflow Examples
+
+This session added model-checker tests for real workflows using the fragment harness, including:
+
+- event delivery interleavings
+- retry steps with limits and errors
+- timeout flows with clock advancement
+- parent/child workflow creation
+
+Look at `packages/fragment-workflows/src/model-checker-examples.test.ts` and
+`packages/fragment-workflows/src/model-checker-runner.test.ts` for full examples.
+
+## Trace-Based Coverage
+
+When you want coverage based on observed behavior (not just database state), enable tracing and use
+trace hashes to avoid revisiting equivalent schedules.
+
+```typescript
+import { defaultTraceHasher } from "@fragno-dev/test";
+
+const traces: unknown[] = [];
+
+const result = await runModelChecker({
+  schema: testSchema,
+  mode: "random",
+  seed: 7,
+  traceRecorder: (event) => traces.push(event),
+  traceHasher: defaultTraceHasher,
+  traceHashMode: "state+trace",
+  createContext,
+  buildTransactions,
+});
+```
+
+Trace events include retrieve outputs, mutation inputs/results, runtime calls, and external events.
+Use `traceHashMode: "trace"` if you want coverage driven purely by behavior (ignoring state hashes).
+
+### Model Checker Tips
+
+- `mode: "exhaustive"` enumerates every interleaving for the configured transactions.
+- `mode: "random"` samples schedules; use `seed` for deterministic runs.
+- `mode: "infinite"` keeps exploring new paths until `maxSchedules` or the frontier is exhausted.
+- Use `defaultStateHasher` if you want the checker to avoid revisiting equivalent database states.
